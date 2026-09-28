@@ -1,0 +1,88 @@
+TOOLS = ["bandit", "codeql", "horusec", "pylint", "semgrep"]
+PROJECTS = [
+    "ansible", "bandit", "celery", "django", "flask",
+    "numpy", "pandas", "pydantic", "scikit-learn", "tornado",
+]
+
+COMMIT_IDS = {
+    "ansible": [
+        "10cd99e9c79168dc544b2f8af12c5ffb1efc90c5",
+        "0336eba0b856b88523ca79afc74223654c17666e",
+        "3223e442abbf889bffc68ee1b3f066c2e500ce2c",
+        "8d775ddced9ac8deb3c2f0a197da3a358070ce9e",
+        "82529e534dd3edd84aba03d86b337f88c58b9982",
+        "f83bccc45778a3bcf97dbb0ce38008580fb0cc88",
+    ],
+    "bandit": [
+        "f3a18ab30bc444e62d02505419ab7059cead0853",
+        "22b4226078b041a16bf05163347a66ab4dbcf3a5",
+        "691f465b4bac758ea1d6dfa9b57d3881a12954fd",
+        "8fd258abbac759d62863779f946d6a88e8eabb0f",
+        "8ff25e07e487f143571cc305e56dd0253c60bc7b",
+        "2d0b675b04c80ae42277e10500db06a0a37bae17",
+    ],
+    "celery": [
+        "92514ac88afc4ccdff31f3a1018b04499607ca1e",
+        "b3cd4988467b14c61d42eaae691ad2ab04923eff",
+        "9ad7d54a25b456111bbce105ed7c654c8ff42263",
+        "e73b71ed2090e83765b14162cadde771c6b520ed",
+        "088c39c0f78b23a9cdf8d1c9e265ea64d02cfd86",
+        "273186043cb93bcb2ce82886b54bfbcd7ddb3459",
+    ],
+    "django": [
+        "deec9b933ee8496274e4c53217a38f31cb59a27f",
+        "c499184f198df8deb8b5f7282b679babef8384ff",
+        "3d3d7f5052edb99bafaa5a2f1a7dd5b968643727",
+        "9e7cc2b628fe8fd3895986af9b7fc9525034c1b0",
+        "c941d0deec0ea08a30670be0fac879f2372f071b",
+        "3cff3209e35a560f94801d428cf7f2a3ecb2a051",
+    ],
+    "flask": [
+        "735a4701d6d5e848241e7d7535db898efb62d400",
+        "f622b1cadea2bed4ea4cc476695e9c181ec5da11",
+        "c12a5d874c5a014495eb2db8a73f40037bc813ac",
+        "ab8149664182b662453a563161aa89013c806dc9",
+        "7fff56f5172c48b6f3aedf17ee14ef5c2533dfd1",
+        "2c1b30d0503cfb064f1cb252e6614a06915a362a",
+    ],
+    "numpy": [
+        "1d49c7f7ff527c696fc26ab2278ad51632a66660",
+        "48606ab22bfdb0e9d7ec4ed5eef984b873b7796d",
+        "7469245786b57405b7ae264b386400061b3b25d3",
+        "3b377854e8b1a55f15bda6f1166fe9954828231b",
+        "bc5e4f811db9487a9ea1618ffb77a33b3919bb8e",
+        "1458b9e79d1a5755eae9adcb346758f449b6b430",
+    ],
+    "pandas": [
+        "a671b5a8bf5dd13fb19f0e88edc679bc9e15c673",
+        "f538741432edf55c6b9fb5d0d496d2dd1d7c2457",
+        "d9cdd2ee5a58015ef6f4d15c7226110c9aab8140",
+        "0691c5cf90477d3503834d983f69350f250a6ff7",
+        "c888af6d0bb674932007623c0867e1fbd4bdc2c6",
+        "9c8bc3e55188c8aff37207a74f1dd144980b8874",
+    ],
+    "pydantic": [
+        "9f48fc28db791ad15e389c3c0bf7dcbdd81dd0eb",
+        "ed92d0a921d3464f08c5aa67dcbd262bf67110b1",
+        "c326748b0119f12e284c280825d4ab6d3576643c",
+        "bff747748e57c0db384dbd0df886fa623fa3a703",
+        "5f033e46c54fea1b59b6894d6527daf49475e690",
+        "1a8850d101e67d2744ba8c6286e1172d7cd89d0b",
+    ],
+    "scikit-learn": [
+        "46b5f541138458803e39f9ce5810878849e4ecf7",
+        "4023f7f2f341e331547c69a9ecb690197a52890b",
+        "156ef141f3b270edb06c8ae9af37c55253c0aabe",
+        "f159b78dc59f250cdde8fe391a21f0bc871960ad",
+        "5194440b5d41e73ff436c45e35aa1476223f753c",
+        "25dee604bae18205b01548348388baf7a1cdfe0e",
+    ],
+    "tornado": [
+        "e4d698433b44f350d4908da9ca2cac475c92dfdc",
+        "b3f2a4bb6fb55f6b1b1e890cdd6332665cfe4a75",
+        "2a0e1d13b5222dca4388c0ec8a4bb74ea6fa4af2",
+        "a5ecfab15e52202a46d34638aad93cddca86d87b",
+        "bfe748948581fff5fef41d6297bcf5baf6915dd6",
+        "547e6d86972238f1f5333a85f12b17fb33626899",
+    ],
+}
