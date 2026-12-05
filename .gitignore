@@ -1,14 +1,40 @@
-# IDE
+# Local IDE and Python runtime
 .idea/
 .vscode/
-
-# Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
 
+# Experiment inputs
+/source_code/
+/warning_set/
+
+# Experiment outputs
+/results*/
+/refactoring_cache*/
+/experiment_logs*/
+/experiments/
+/tests_backup/
+/sklearn_diagnosis/
+
+# Logs and temporary files
 *.log
-cwe_count.py
-CHANGELOG_REFACTOR.md
+*_stderr.txt
+*.bak
+*.backup_*
+/.warnings_*.tmp
+/.merge_*.tmp
+/TEST_RESULTS.txt
+/V4_PATCH说明.txt
+/数据兼容补丁说明.txt
+/CHANGELOG_REFACTOR.md
+
+# Dataset archives
+/all_warnings_direct.json
+/all_warnings_lifecycle_v4.json
+/all_warnings_direct.zip
+/all_warnings_lifecycle_v4.zip
 

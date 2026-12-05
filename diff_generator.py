@@ -1,113 +1,11 @@
 from __future__ import annotations
 
-import hashlib
 import os
 import re
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
+from git_diff_utils import extract_file_diff
 from path_utils import join_source_path, normalize_relative_path
-
-
-class SnapshotRenameResolver:
-    """
-    Minimal file-level rename/move detector for Python snapshots.
-
-    There is intentionally no similarity threshold here.  A mapping is created only
-    when a warning-bearing file disappears from its old path and exactly one new
-    file has identical content.  Changed renames are left to the later SOTA-style
-    hash fallback (or to a future Python refactoring detector).
-    """
-
-    def __init__(self):
-        self._content_cache: Dict[str, Optional[bytes]] = {}
-        self._hash_cache: Dict[str, Optional[str]] = {}
-        self._file_list_cache: Dict[str, List[str]] = {}
-
-    def _content(self, path: str) -> Optional[bytes]:
-        key = os.path.abspath(path)
-        if key in self._content_cache:
-            return self._content_cache[key]
-        try:
-            with open(path, "rb") as handle:
-                content = handle.read()
-        except OSError:
-            content = None
-        self._content_cache[key] = content
-        return content
-
-    def _sha1(self, path: str) -> Optional[str]:
-        key = os.path.abspath(path)
-        if key in self._hash_cache:
-            return self._hash_cache[key]
-        content = self._content(path)
-        digest = hashlib.sha1(content).hexdigest() if content is not None else None
-        self._hash_cache[key] = digest
-        return digest
-
-    def _list_files(self, root: str) -> List[str]:
-        key = os.path.abspath(root)
-        if key in self._file_list_cache:
-            return self._file_list_cache[key]
-        result: List[str] = []
-        if os.path.isdir(root):
-            for current_root, dirs, files in os.walk(root):
-                dirs[:] = [d for d in dirs if d not in {".git", "__pycache__", ".tox", ".venv", "venv"}]
-                for filename in files:
-                    full = os.path.join(current_root, filename)
-                    result.append(normalize_relative_path(os.path.relpath(full, root)))
-        self._file_list_cache[key] = result
-        return result
-
-    def detect(
-        self,
-        parent_source_dir: str,
-        child_source_dir: str,
-        parent_paths: Iterable[str],
-        child_paths: Iterable[str],
-    ) -> Dict[str, Dict[str, object]]:
-        del child_paths  # kept in the signature for compatibility with callers
-
-        warning_parent_paths = sorted({normalize_relative_path(p) for p in parent_paths if p})
-        source_parent_paths = set(self._list_files(parent_source_dir))
-        source_child_paths = set(self._list_files(child_source_dir))
-
-        old_only = [
-            path for path in warning_parent_paths
-            if path in source_parent_paths and path not in source_child_paths
-        ]
-        if not old_only:
-            return {}
-
-        relevant_extensions = {os.path.splitext(path)[1].lower() for path in old_only}
-        new_only = [
-            path for path in source_child_paths
-            if path not in source_parent_paths
-            and os.path.splitext(path)[1].lower() in relevant_extensions
-        ]
-
-        new_by_hash: Dict[str, List[str]] = {}
-        for new_rel in new_only:
-            digest = self._sha1(join_source_path(child_source_dir, new_rel))
-            if digest:
-                new_by_hash.setdefault(digest, []).append(new_rel)
-
-        mapping: Dict[str, Dict[str, object]] = {}
-        used_new: set[str] = set()
-        for old_rel in old_only:
-            digest = self._sha1(join_source_path(parent_source_dir, old_rel))
-            if not digest:
-                continue
-            candidates = [path for path in new_by_hash.get(digest, []) if path not in used_new]
-            # Avoid guessing when several identical destination files exist.
-            if len(candidates) != 1:
-                continue
-            new_rel = candidates[0]
-            mapping[old_rel] = {
-                "new_path": new_rel,
-                "kind": "exact_content",
-            }
-            used_new.add(new_rel)
-        return mapping
 
 
 class DiffGenerator:
@@ -192,13 +90,11 @@ class DiffGenerator:
         if old_version_index is None or new_version_index is None:
             return None
 
-        project_root = os.path.dirname(os.path.abspath(old_source_dir))
-        git_diff_path = os.path.join(
-            project_root,
-            "diffs",
-            f"v{old_version_index}-v{new_version_index}.diff",
+        full_diff = self.load_project_diff(
+            old_source_dir,
+            int(old_version_index),
+            int(new_version_index),
         )
-        full_diff = self._load_full_diff(git_diff_path)
         if not full_diff:
             return None
 
@@ -218,34 +114,22 @@ class DiffGenerator:
         return header if header.strip() else None
 
     def _extract_file_diff(self, full_diff: str, relative_path: str) -> Optional[str]:
-        target = normalize_relative_path(relative_path)
-        blocks: List[str] = []
-        current: List[str] = []
+        return extract_file_diff(full_diff, relative_path)
 
-        for line in full_diff.splitlines(keepends=True):
-            if line.startswith("diff --git "):
-                if current:
-                    blocks.append("".join(current))
-                current = [line]
-            elif current:
-                current.append(line)
-        if current:
-            blocks.append("".join(current))
-
-        fallback: Optional[str] = None
-        for block in blocks:
-            match = self.DIFF_FILE_PATTERN.search(block)
-            if not match:
-                continue
-            a_path = normalize_relative_path(match.group(1))
-            b_path = normalize_relative_path(match.group(2))
-            if target == a_path or target == b_path:
-                return block
-            # Some generated diffs may carry an extra repository prefix.  Keep the
-            # old suffix-tolerant behaviour without using an unrestricted substring.
-            if a_path.endswith("/" + target) or b_path.endswith("/" + target):
-                fallback = fallback or block
-        return fallback
+    def load_project_diff(
+        self,
+        old_source_dir: str,
+        old_version_index: int,
+        new_version_index: int,
+    ) -> Optional[str]:
+        """Load/cache one pre-generated project Git diff (vX-vY.diff)."""
+        project_root = os.path.dirname(os.path.abspath(old_source_dir))
+        git_diff_path = os.path.join(
+            project_root,
+            "diffs",
+            f"v{old_version_index}-v{new_version_index}.diff",
+        )
+        return self._load_full_diff(git_diff_path)
 
     def _extract_relevant_hunks(self, file_diff: str, start_line: int, end_line: int) -> Optional[str]:
         lines = file_diff.splitlines(keepends=True)

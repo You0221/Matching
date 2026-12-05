@@ -12,9 +12,9 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from Warning_group import WarningGrouper
-from diff_generator import SnapshotRenameResolver
-from diff_matcher import DifflibMatcher
+from diff_matcher import LocationMatcher
 from path_utils import join_source_path, normalize_line_range, normalize_relative_path, safe_int, warning_range
+from refactoring_support import RefactoringMapping, COMPLEX_TYPES
 
 
 class Matcher:
@@ -22,10 +22,13 @@ class Matcher:
     Paper-inspired cross-version warning matcher adapted to Python snapshots.
 
     Baseline flow:
-      unchanged file -> exact matching
-      changed file   -> location + snippet candidate evidence -> Hungarian assignment
-      exact-content move/rename -> snapshot-level path mapping -> same matching logic
-      remaining      -> SOTA-style cross-file hash fallback (first unmatched match)
+      unchanged same-path file -> exact matching
+      changed same-path file   -> Git-Myers location + precise snippet -> Hungarian
+      remaining warnings       -> SOTA-style global hash fallback with ambiguity exclusion
+
+    No standalone rename/refactoring detector is used in this baseline.  Cross-file
+    movement is left to the SOTA-style Hash stage until a reliable Python
+    refactoring detector is introduced.
 
     TP/FP semantics are intentionally left to matcher.py (the dataset labelling layer).
     """
@@ -35,15 +38,14 @@ class Matcher:
         matching_threshold: int = 3,
         context_lines: int = 3,
         snippet_similarity: float = 0.9,
-        hash_size: int = 20,
+        hash_size: int = 100,
         cwe_mapping_dir: Optional[str] = None,
     ):
         self.MATCHING_THRESHOLD = int(matching_threshold)
         self.CONTEXT_LINES = int(context_lines)
         self.SNIPPET_SIMILARITY = float(snippet_similarity)  # retained for future experiments
         self.HASH_SIZE = int(hash_size)
-        self.diff_matcher = DifflibMatcher(epsilon=self.MATCHING_THRESHOLD)
-        self.rename_resolver = SnapshotRenameResolver()
+        self.diff_matcher = LocationMatcher(epsilon=self.MATCHING_THRESHOLD)
         self._content_cache: Dict[str, Optional[str]] = {}
         self.tool_converters = {
             "bandit": self._convert_bandit,
@@ -60,16 +62,20 @@ class Matcher:
     # ------------------------------------------------------------------
     # Warning conversion / normalization
     # ------------------------------------------------------------------
-    def load_warnings(self, json_file_path: str) -> List[Dict]:
+    def load_warnings(self, json_file_path: str, strict: bool = False) -> List[Dict]:
         try:
-            with open(json_file_path, "r", encoding="utf-8") as handle:
+            with open(json_file_path, "r", encoding="utf-8-sig") as handle:
                 data = json.load(handle)
             if not isinstance(data, list):
+                if strict:
+                    raise ValueError("警告 JSON 必须为列表")
                 print(f"警告: 文件 {json_file_path} 不是列表格式，跳过")
                 return []
             tool = self._identify_tool(data, json_file_path)
             converter = self.tool_converters.get(tool)
             if converter is None:
+                if strict:
+                    raise ValueError(f"不支持的工具: {tool}")
                 print(f"警告: 不支持的工具 {tool}，跳过文件 {json_file_path}")
                 return []
             warnings = converter(data)
@@ -82,6 +88,8 @@ class Matcher:
             print(f"从 {os.path.basename(json_file_path)} 加载了 {len(warnings)} 个警告 (工具: {tool})")
             return warnings
         except Exception as exc:
+            if strict:
+                raise ValueError(f"加载警告文件失败: {json_file_path}: {exc}") from exc
             print(f"加载文件 {json_file_path} 时出错: {exc}")
             return []
 
@@ -291,7 +299,7 @@ class Matcher:
             return False
         return self._exact_signature(alarm1) == self._exact_signature(alarm2)
 
-    def _exact_stage(self, parent_alarms: Sequence[Dict], child_alarms: Sequence[Dict], *, renamed: bool) -> List[Tuple[Dict, Dict, str]]:
+    def _exact_stage(self, parent_alarms: Sequence[Dict], child_alarms: Sequence[Dict]) -> List[Tuple[Dict, Dict, str]]:
         buckets: Dict[Tuple, deque] = defaultdict(deque)
         for child in child_alarms:
             buckets[self._exact_signature(child)].append(child)
@@ -299,7 +307,7 @@ class Matcher:
         for parent in parent_alarms:
             bucket = buckets.get(self._exact_signature(parent))
             if bucket:
-                matches.append((parent, bucket.popleft(), "rename_exact" if renamed else "exact"))
+                matches.append((parent, bucket.popleft(), "exact"))
         return matches
 
     def location_matching(self, parent_alarm: Dict, child_alarm: Dict, opcodes: List[Dict]) -> bool:
@@ -326,29 +334,85 @@ class Matcher:
         return "\n".join(lines)
 
     def calculate_similarity(self, snippet1: str, snippet2: str) -> float:
+        # Retained only for future experiments; the baseline snippet matcher below
+        # uses exact source-text equality.
         norm1, norm2 = self.normalize_code(snippet1), self.normalize_code(snippet2)
         if not norm1 or not norm2:
             return 0.0
         return difflib.SequenceMatcher(None, norm1, norm2, autojunk=False).ratio()
 
-    def get_line_alarm_snippet(self, alarm: Dict, content: str) -> Optional[str]:
+    @staticmethod
+    def _column_base(tool: str) -> Optional[int]:
+        """Return the column base used by the normalized raw tool export.
+
+        Bandit/Pylint expose Python-style zero-based columns.  SARIF/CodeQL and
+        Semgrep positions are one-based.  Horusec exports in this dataset do not
+        provide a reliable end column, so precise slicing is deliberately skipped.
+        """
+        tool = str(tool or "").lower()
+        if tool in {"bandit", "pylint"}:
+            return 0
+        if tool in {"codeql", "semgrep"}:
+            return 1
+        return None
+
+    def get_source_location_snippet(self, alarm: Dict, content: str) -> Optional[str]:
+        """Extract the exact source text covered by a warning location when possible.
+
+        If both start/end columns are available, use them in addition to the line
+        range.  Otherwise fall back to the complete start..end lines.  This mirrors
+        the SOTA definition while still supporting tools that only report line-level
+        locations.
+        """
         if not content:
             return None
-        start, end = warning_range(alarm)
+        start_line, end_line = warning_range(alarm)
         lines = content.splitlines()
-        if start < 1 or end < start or end > len(lines):
+        if start_line < 1 or end_line < start_line or end_line > len(lines):
             return None
-        return "\n".join(lines[start - 1:end])
+
+        start_col = alarm.get("col_offset")
+        end_col = alarm.get("end_col_offset")
+        base = self._column_base(str(alarm.get("tool", "")))
+        if start_col is None or end_col is None or base is None:
+            return "\n".join(lines[start_line - 1:end_line])
+
+        try:
+            start_idx = max(0, int(start_col) - base)
+            end_idx = max(0, int(end_col) - base)
+        except (TypeError, ValueError):
+            return "\n".join(lines[start_line - 1:end_line])
+
+        if start_line == end_line:
+            line = lines[start_line - 1]
+            if start_idx > len(line) or end_idx < start_idx:
+                return "\n".join(lines[start_line - 1:end_line])
+            return line[start_idx:min(end_idx, len(line))]
+
+        first = lines[start_line - 1]
+        last = lines[end_line - 1]
+        if start_idx > len(first) or end_idx < 0:
+            return "\n".join(lines[start_line - 1:end_line])
+        parts = [first[start_idx:]]
+        if end_line - start_line > 1:
+            parts.extend(lines[start_line:end_line - 1])
+        parts.append(last[:min(end_idx, len(last))])
+        return "\n".join(parts)
+
+    # Compatibility name retained for callers/tests from earlier versions.
+    def get_line_alarm_snippet(self, alarm: Dict, content: str) -> Optional[str]:
+        return self.get_source_location_snippet(alarm, content)
 
     def snippet_matching(self, parent_alarm: Dict, child_alarm: Dict, parent_content: str, child_content: str) -> bool:
         if str(parent_alarm.get("test_id", "")) != str(child_alarm.get("test_id", "")):
             return False
-        parent_snippet = self.get_line_alarm_snippet(parent_alarm, parent_content)
-        child_snippet = self.get_line_alarm_snippet(child_alarm, child_content)
-        if not parent_snippet or not child_snippet:
+        parent_snippet = self.get_source_location_snippet(parent_alarm, parent_content)
+        child_snippet = self.get_source_location_snippet(child_alarm, child_content)
+        if parent_snippet is None or child_snippet is None or parent_snippet == "" or child_snippet == "":
             return False
-        # Paper-like baseline: exact snippet equality. Similarity remains an optional future improvement.
-        return parent_snippet.strip() == child_snippet.strip()
+        # SOTA-style baseline: exact source-text equality, no fuzzy threshold and no
+        # whitespace stripping (important for Python indentation).
+        return parent_snippet == child_snippet
 
     def _hungarian_stage(
         self,
@@ -357,8 +421,6 @@ class Matcher:
         parent_content: str,
         child_content: str,
         opcodes: List[Dict],
-        *,
-        renamed: bool,
     ) -> List[Tuple[Dict, Dict, str]]:
         if not parent_alarms or not child_alarms:
             return []
@@ -377,7 +439,6 @@ class Matcher:
             if not children:
                 continue
             evidence = np.zeros((len(parents), len(children)), dtype=int)
-            distance = np.zeros((len(parents), len(children)), dtype=int)
             loc_flags = np.zeros_like(evidence, dtype=bool)
             snippet_flags = np.zeros_like(evidence, dtype=bool)
 
@@ -388,14 +449,12 @@ class Matcher:
                     loc_flags[i, j] = loc
                     snippet_flags[i, j] = snip
                     evidence[i, j] = int(loc) + int(snip)  # 1:1 evidence, both => 2
-                    distance[i, j] = self.diff_matcher.projected_distance(
-                        int(parent.get("line_number", 0)), int(child.get("line_number", 0)), opcodes
-                    )
 
             if not np.any(evidence > 0):
                 continue
-            # Evidence dominates. Distance only makes ties deterministic and less error-prone.
-            cost = -(evidence.astype(np.int64) * 1_000_000) + distance
+            # StaticTracker-style matrix: each matching strategy contributes one
+            # unit of evidence; Hungarian maximizes the total evidence globally.
+            cost = -evidence.astype(np.int64)
             rows, cols = linear_sum_assignment(cost)
             for i, j in zip(rows, cols):
                 if evidence[i, j] <= 0:
@@ -406,101 +465,320 @@ class Matcher:
                     base = "location"
                 else:
                     base = "snippet"
-                match_type = f"rename_{base}" if renamed else base
-                matches.append((parents[i], children[j], match_type))
+                matches.append((parents[i], children[j], base))
         return matches
+
+
+    def _refactoring_stage(
+        self,
+        parents: Sequence[Dict],
+        children: Sequence[Dict],
+        parent_source_dir: str,
+        child_source_dir: str,
+        mappings: Sequence[RefactoringMapping],
+    ) -> Tuple[List[Tuple[Dict, Dict, str]], Dict[str, str]]:
+        """Use RefactoringMiner entity mappings before ordinary same-path matching.
+
+        Refactoring information itself does not force a warning match.  It only
+        changes the candidate search space from the old entity/file to the mapped
+        entity/file.  A candidate still needs Location-style relative-position
+        evidence and/or exact Snippet evidence, after which Hungarian performs the
+        one-to-one assignment.
+        """
+        if not mappings or not parents:
+            return [], {}
+
+        parent_by_id = {str(w["unique_id"]): w for w in parents}
+        child_by_id = {str(w["unique_id"]): w for w in children}
+        pair_score: Dict[Tuple[str, str], int] = {}
+        pair_loc: Set[Tuple[str, str]] = set()
+        pair_snip: Set[Tuple[str, str]] = set()
+        target_paths: Dict[str, Set[str]] = defaultdict(set)
+
+        children_by_path_rule: Dict[Tuple[str, str], List[Dict]] = defaultdict(list)
+        for child in children:
+            children_by_path_rule[(normalize_relative_path(child.get("filename", "")), str(child.get("test_id", "")))].append(child)
+
+        parents_by_path = defaultdict(list)
+        for parent in parents:
+            parents_by_path[normalize_relative_path(parent.get("filename", ""))].append(parent)
+        content_cache: Dict[Tuple[str, str], Optional[str]] = {}
+        for mapping in mappings:
+            left_path = normalize_relative_path(mapping.left.file_path)
+            right_path = normalize_relative_path(mapping.right.file_path)
+            if not left_path or not right_path:
+                continue
+            affected_parents = [
+                p for p in parents_by_path[left_path]
+                if mapping.left.contains_line(int(p.get("line_number", 0) or 0))
+            ]
+            if not affected_parents:
+                continue
+
+            for parent in affected_parents:
+                p_id = str(parent["unique_id"])
+                target_paths[p_id].add(right_path)
+                rule = str(parent.get("test_id", ""))
+                candidates = children_by_path_rule.get((right_path, rule), [])
+                if not candidates:
+                    continue
+
+                p_line = int(parent.get("line_number", 0) or 0)
+                p_offset = p_line - mapping.left.start_line
+                p_key = ("p", left_path)
+                if p_key not in content_cache:
+                    content_cache[p_key] = self.get_file_content(join_source_path(parent_source_dir, left_path))
+                parent_content = content_cache[p_key]
+
+                for child in candidates:
+                    c_line = int(child.get("line_number", 0) or 0)
+                    if not mapping.right.contains_line(c_line):
+                        continue
+                    c_id = str(child["unique_id"])
+                    c_offset = c_line - mapping.right.start_line
+                    edge = (p_id, c_id)
+                    score = 0
+                    has_loc = abs(p_offset - c_offset) <= self.MATCHING_THRESHOLD
+                    has_snip = False
+                    if has_loc:
+                        score += 1
+
+                    c_key = ("c", right_path)
+                    if c_key not in content_cache:
+                        content_cache[c_key] = self.get_file_content(join_source_path(child_source_dir, right_path))
+                    child_content = content_cache[c_key]
+                    if parent_content is not None and child_content is not None:
+                        if self.snippet_matching(parent, child, parent_content, child_content):
+                            score += 1
+                            has_snip = True
+
+                    if score > pair_score.get(edge, 0):
+                        pair_score[edge] = score
+                        # Both flags must come from the same mapping, not two unrelated ones.
+                        pair_loc.discard(edge)
+                        pair_snip.discard(edge)
+                        if has_loc:
+                            pair_loc.add(edge)
+                        if has_snip:
+                            pair_snip.add(edge)
+
+        # A weak location-only edge cannot resolve equally strong competing edges.
+        best_parent, best_child = defaultdict(int), defaultdict(int)
+        for (pid, cid), score in pair_score.items():
+            best_parent[pid] = max(best_parent[pid], score)
+            best_child[cid] = max(best_child[cid], score)
+        p_best_counts, c_best_counts = Counter(), Counter()
+        for (pid, cid), score in pair_score.items():
+            if score == best_parent[pid]:
+                p_best_counts[pid] += 1
+            if score == best_child[cid]:
+                c_best_counts[cid] += 1
+        for edge in list(pair_score):
+            pid, cid = edge
+            if edge in pair_loc and edge not in pair_snip and (
+                best_parent[pid] > 1 or best_child[cid] > 1 or p_best_counts[pid] > 1 or c_best_counts[cid] > 1
+            ):
+                del pair_score[edge]
+        if not pair_score:
+            unique_targets = {pid: next(iter(paths)) for pid, paths in target_paths.items() if len(paths) == 1}
+            return [], unique_targets
+
+        p_ids = sorted({p for p, _ in pair_score})
+        c_ids = sorted({c for _, c in pair_score})
+        p_index = {pid: i for i, pid in enumerate(p_ids)}
+        c_index = {cid: i for i, cid in enumerate(c_ids)}
+        matrix = np.zeros((len(p_ids), len(c_ids)), dtype=int)
+        for edge, score in pair_score.items():
+            matrix[p_index[edge[0]], c_index[edge[1]]] = score
+
+        rows, cols = linear_sum_assignment(-matrix)
+        matches: List[Tuple[Dict, Dict, str]] = []
+        for i, j in zip(rows, cols):
+            if matrix[i, j] <= 0:
+                continue
+            edge = (p_ids[i], c_ids[j])
+            has_loc = edge in pair_loc
+            has_snip = edge in pair_snip
+            if has_loc and has_snip:
+                match_type = "refactoring_location_and_snippet"
+            elif has_loc:
+                match_type = "refactoring_location"
+            else:
+                match_type = "refactoring_snippet"
+            matches.append((parent_by_id[edge[0]], child_by_id[edge[1]], match_type))
+
+        unique_targets = {pid: next(iter(paths)) for pid, paths in target_paths.items() if len(paths) == 1}
+        return matches, unique_targets
+
+    def _complex_refactoring_stage(self, parents, children, parent_dir, child_dir, mappings):
+        """Complex refactorings: require exact snippet and mutually unique warning pair.
+
+        Run after ordinary matching; no location-only match or fix-target inference.
+        """
+        p_by_path, c_by_path = defaultdict(list), defaultdict(list)
+        for p in parents:
+            p_by_path[normalize_relative_path(p.get("filename", ""))].append(p)
+        for c in children:
+            c_by_path[normalize_relative_path(c.get("filename", ""))].append(c)
+        p_edges, c_edges = defaultdict(set), defaultdict(set)
+        p_index = {p["unique_id"]: p for p in parents}
+        c_index = {c["unique_id"]: c for c in children}
+        for m in mappings:
+            left = p_by_path[m.left.file_path]
+            right = c_by_path[m.right.file_path]
+            if not left or not right:
+                continue
+            pc = self.get_file_content(join_source_path(parent_dir, m.left.file_path))
+            cc = self.get_file_content(join_source_path(child_dir, m.right.file_path))
+            if pc is None or cc is None:
+                continue
+            for p in left:
+                ps, pe = warning_range(p)
+                if not (m.left.contains_line(ps) and m.left.contains_line(pe)):
+                    continue
+                for c in right:
+                    cs, ce = warning_range(c)
+                    if not (m.right.contains_line(cs) and m.right.contains_line(ce)):
+                        continue
+                    snippet = self.get_source_location_snippet(p, pc)
+                    if snippet and snippet.strip() and self.snippet_matching(p, c, pc, cc):
+                        p_edges[p["unique_id"]].add(c["unique_id"])
+                        c_edges[c["unique_id"]].add(p["unique_id"])
+        result = []
+        for pid, candidates in p_edges.items():
+            if len(candidates) == 1:
+                cid = next(iter(candidates))
+                if len(c_edges[cid]) == 1:
+                    result.append((p_index[pid], c_index[cid], "refactoring_complex_snippet"))
+        return result
 
     # ------------------------------------------------------------------
     # Hash fallback
     # ------------------------------------------------------------------
+    _GENERIC_TOKEN_PATTERN = re.compile(r"[A-Za-z_]\w*|\d+(?:\.\d+)?|[^\s]", re.UNICODE)
+
+    @classmethod
+    def _token_matches(cls, text: str):
+        return list(cls._GENERIC_TOKEN_PATTERN.finditer(text or ""))
+
     @staticmethod
-    def _split_into_tokens(text: str) -> List[str]:
-        """Tokenization kept close to the project's original SOTA-style hash matcher."""
-        if not text:
-            return []
-        pattern = r"""
-            \b(?:def|class|if|else|elif|for|while|try|except|finally|with|import|from|as|
-                return|yield|pass|break|continue|assert|raise|global|nonlocal|
-                True|False|None|and|or|not|in|is)\b|
-            [a-zA-Z_]\w*|
-            \d+|
-            \S
+    def _line_start_offsets(content: str) -> List[int]:
+        starts = [0]
+        offset = 0
+        for line in content.splitlines(keepends=True):
+            offset += len(line)
+            starts.append(offset)
+        return starts
+
+    def _warning_start_offset(self, warning: Dict, content: str) -> Optional[int]:
+        line = int(warning.get("line_number", 0) or 0)
+        source_lines = content.splitlines(keepends=True)
+        if line < 1 or line > len(source_lines):
+            return None
+        starts = self._line_start_offsets(content)
+        # starts[k-1] is the absolute beginning of 1-based line k.
+        line_start = starts[line - 1]
+        col = warning.get("col_offset")
+        base = self._column_base(str(warning.get("tool", "")))
+        if col is None or base is None:
+            return line_start
+        try:
+            return line_start + max(0, int(col) - base)
+        except (TypeError, ValueError):
+            return line_start
+
+    def _sota_hashes(self, warning: Dict, content: str) -> Tuple[Optional[str], Optional[str]]:
+        """Compute the SOTA paper's two n-token directional context hashes.
+
+        h_left uses exactly n tokens ending at (and including) the first token in
+        the warning location.  h_right uses exactly n tokens starting at that token.
+        A direction is undefined when fewer than n tokens are available.
         """
-        return [match.group() for match in re.finditer(pattern, text, re.VERBOSE)]
+        token_matches = self._token_matches(content)
+        if not token_matches:
+            return None, None
+        start_offset = self._warning_start_offset(warning, content)
+        if start_offset is None:
+            return None, None
 
-    def _hash_first_tokens(self, text: str) -> Optional[str]:
-        tokens = self._split_into_tokens(text)
-        if not tokens:
-            return None
-        return hashlib.md5(" ".join(tokens[: self.HASH_SIZE]).encode("utf-8")).hexdigest()
+        token_index: Optional[int] = None
+        for idx, match in enumerate(token_matches):
+            if match.start() <= start_offset < match.end() or match.start() >= start_offset:
+                token_index = idx
+                break
+        if token_index is None:
+            return None, None
 
-    def _hash_last_tokens(self, text: str) -> Optional[str]:
-        tokens = self._split_into_tokens(text)
-        if len(tokens) <= self.HASH_SIZE:
-            return None
-        return hashlib.md5(" ".join(tokens[self.HASH_SIZE :]).encode("utf-8")).hexdigest()
+        n = self.HASH_SIZE
+        tokens = [m.group(0) for m in token_matches]
+        left_hash: Optional[str] = None
+        right_hash: Optional[str] = None
+        if token_index + 1 >= n:
+            left_tokens = tokens[token_index - n + 1:token_index + 1]
+            left_hash = hashlib.md5("\x1f".join(left_tokens).encode("utf-8")).hexdigest()
+        if len(tokens) - token_index >= n:
+            right_tokens = tokens[token_index:token_index + n]
+            right_hash = hashlib.md5("\x1f".join(right_tokens).encode("utf-8")).hexdigest()
+        return left_hash, right_hash
 
-    def get_code_snippet(self, content: str, line_number: int) -> Optional[str]:
-        lines = content.splitlines()
-        if line_number < 1 or line_number > len(lines):
-            return None
-        start = max(1, line_number - self.CONTEXT_LINES)
-        end = min(len(lines), line_number + self.CONTEXT_LINES)
-        snippet = lines[start - 1:end]
-        nonempty = [len(line) - len(line.lstrip()) for line in snippet if line.strip()]
-        min_indent = min(nonempty) if nonempty else 0
-        return "\n".join(line[min_indent:] if len(line) >= min_indent else line for line in snippet)
-
-    def _hash_evidence(self, parent: Dict, child: Dict, parent_content: str, child_content: str) -> int:
-        if str(parent.get("test_id", "")) != str(child.get("test_id", "")):
-            return 0
-        p_snip = self.get_code_snippet(parent_content, int(parent.get("line_number", 0)))
-        c_snip = self.get_code_snippet(child_content, int(child.get("line_number", 0)))
-        if not p_snip or not c_snip:
-            return 0
-        p_first, p_last = self._hash_first_tokens(p_snip), self._hash_last_tokens(p_snip)
-        c_first, c_last = self._hash_first_tokens(c_snip), self._hash_last_tokens(c_snip)
-        score = int(bool(p_first and c_first and p_first == c_first))
-        score += int(bool(p_last and c_last and p_last == c_last))
-        return score
-
-    def _hash_first_match_stage(
+    def _hash_stage(
         self,
         parents: Sequence[Dict],
         children: Sequence[Dict],
         parent_source_dir: str,
         child_source_dir: str,
     ) -> List[Tuple[Dict, Dict, str]]:
-        """
-        SOTA-style hash fallback.
+        """SOTA-style global hash fallback with ambiguity exclusion.
 
-        Iterate unmatched parent warnings in their existing order and match each to
-        the first still-unmatched child warning whose rule id and surrounding-code
-        hash agree.  This intentionally mirrors the pre-StaticTracker SOTA fallback
-        rather than introducing an additional Hungarian assignment not present in
-        the paper.
+        Location/snippet have already failed at this point.  For each rule and each
+        directional hash value, a hash is usable only when it occurs exactly once on
+        both sides.  Conflicting or duplicate hash evidence is not forced into a
+        match, matching the SOTA paper's conservative treatment of duplicated code.
         """
+        parent_keys: Dict[Tuple[str, str, str], List[Dict]] = defaultdict(list)
+        child_keys: Dict[Tuple[str, str, str], List[Dict]] = defaultdict(list)
+
+        def add_warning(index: Dict[Tuple[str, str, str], List[Dict]], warning: Dict, source_dir: str) -> None:
+            path = join_source_path(source_dir, warning.get("filename", ""))
+            content = self.get_file_content(path)
+            if content is None:
+                return
+            left_hash, right_hash = self._sota_hashes(warning, content)
+            rule = str(warning.get("test_id", ""))
+            if left_hash:
+                index[(rule, "left", left_hash)].append(warning)
+            if right_hash:
+                index[(rule, "right", right_hash)].append(warning)
+
+        for warning in parents:
+            add_warning(parent_keys, warning, parent_source_dir)
+        for warning in children:
+            add_warning(child_keys, warning, child_source_dir)
+
+        # Unique hash evidence proposes candidate edges.  Because a warning has two
+        # hashes, require the resulting candidate relation itself to be one-to-one.
+        candidate_pairs: Set[Tuple[str, str]] = set()
+        parent_by_id = {str(w["unique_id"]): w for w in parents}
+        child_by_id = {str(w["unique_id"]): w for w in children}
+        for key, p_group in parent_keys.items():
+            c_group = child_keys.get(key, [])
+            if len(p_group) == 1 and len(c_group) == 1:
+                candidate_pairs.add((str(p_group[0]["unique_id"]), str(c_group[0]["unique_id"])))
+
+        p_adj: Dict[str, Set[str]] = defaultdict(set)
+        c_adj: Dict[str, Set[str]] = defaultdict(set)
+        for p_id, c_id in candidate_pairs:
+            p_adj[p_id].add(c_id)
+            c_adj[c_id].add(p_id)
+
         matches: List[Tuple[Dict, Dict, str]] = []
-        used_children: Set[str] = set()
-        for parent in parents:
-            parent_path = join_source_path(parent_source_dir, parent.get("filename", ""))
-            parent_content = self.get_file_content(parent_path)
-            if parent_content is None:
+        for p_id, children_ids in p_adj.items():
+            if len(children_ids) != 1:
                 continue
-            for child in children:
-                child_id = child.get("unique_id")
-                if child_id in used_children:
-                    continue
-                if str(parent.get("test_id", "")) != str(child.get("test_id", "")):
-                    continue
-                child_path = join_source_path(child_source_dir, child.get("filename", ""))
-                child_content = self.get_file_content(child_path)
-                if child_content is None:
-                    continue
-                if self._hash_evidence(parent, child, parent_content, child_content) > 0:
-                    matches.append((parent, child, "hash"))
-                    used_children.add(str(child_id))
-                    break
+            c_id = next(iter(children_ids))
+            if len(c_adj[c_id]) != 1:
+                continue
+            matches.append((parent_by_id[p_id], child_by_id[c_id], "hash"))
         return matches
 
     # ------------------------------------------------------------------
@@ -512,10 +790,11 @@ class Matcher:
         child_warnings: List[Dict],
         parent_source_dir: str,
         child_source_dir: str,
+        full_git_diff: Optional[str] = None,
+        refactorings: Optional[Sequence[RefactoringMapping]] = None,
     ) -> Dict[str, object]:
+        del full_git_diff  # kept only for backwards-compatible callers; Location runs Git Myers directly.
         print(f"\n开始匹配: 父版本 {len(parent_warnings)} 条, 子版本 {len(child_warnings)} 条")
-        parent_by_id = {w["unique_id"]: w for w in parent_warnings}
-        child_by_id = {w["unique_id"]: w for w in child_warnings}
         parent_tracked: Set[str] = set()
         child_tracked: Set[str] = set()
         matched_pairs: List[Dict] = []
@@ -535,7 +814,22 @@ class Matcher:
                 })
                 stats[match_type] += 1
 
+        # 0) Refactoring-aware candidate remapping.  This mirrors StaticTracker's
+        #    idea of adjusting warning metadata before re-applying Location/Snippet,
+        #    while keeping Hash as a fallback because Python support is newer and
+        #    the dataset may contain transformations not covered by the detector.
+        refactoring_target_paths: Dict[str, str] = {}
+        if refactorings:
+            ref_matches, refactoring_target_paths = self._refactoring_stage(
+                parent_warnings, child_warnings, parent_source_dir, child_source_dir,
+                [m for m in refactorings if m.type not in COMPLEX_TYPES]
+            )
+            record(ref_matches)
+
         # 1) Same-path matching. Grouping is an equivalent search-space optimization.
+        #    Unchanged files use Exact. Changed files use Git Myers to reconstruct
+        #    paper-style paired ranges, then Location + Snippet candidates are
+        #    assigned one-to-one with Hungarian.
         groups = WarningGrouper.group_warnings(parent_warnings, child_warnings)
         for relative_path, group in groups.items():
             parents = [w for w in group["parent"] if w["unique_id"] not in parent_tracked]
@@ -549,44 +843,28 @@ class Matcher:
             if parent_content is None or child_content is None:
                 continue
             if parent_content == child_content:
-                record(self._exact_stage(parents, children, renamed=False))
+                record(self._exact_stage(parents, children))
             else:
-                opcodes = self.diff_matcher.get_diff_opcodes(parent_content.splitlines(), child_content.splitlines())
-                record(self._hungarian_stage(parents, children, parent_content, child_content, opcodes, renamed=False))
+                opcodes = self.diff_matcher.get_range_mapping(
+                    parent_content.splitlines(),
+                    child_content.splitlines(),
+                    parent_file_path=parent_file,
+                    child_file_path=child_file,
+                )
+                record(self._hungarian_stage(parents, children, parent_content, child_content, opcodes))
 
-        # 2) Minimal file-level move/rename mapping: only identical-content path changes.
-        parent_paths = [w.get("filename", "") for w in parent_warnings]
-        child_paths = [w.get("filename", "") for w in child_warnings]
-        rename_map = self.rename_resolver.detect(parent_source_dir, child_source_dir, parent_paths, child_paths)
-        parent_by_path: Dict[str, List[Dict]] = defaultdict(list)
-        child_by_path: Dict[str, List[Dict]] = defaultdict(list)
-        for warning in parent_warnings:
-            parent_by_path[normalize_relative_path(warning.get("filename", ""))].append(warning)
-        for warning in child_warnings:
-            child_by_path[normalize_relative_path(warning.get("filename", ""))].append(warning)
-
-        for old_path, info in rename_map.items():
-            new_path = str(info["new_path"])
-            parents = [w for w in parent_by_path.get(old_path, []) if w["unique_id"] not in parent_tracked]
-            children = [w for w in child_by_path.get(new_path, []) if w["unique_id"] not in child_tracked]
-            if not parents or not children:
-                continue
-            parent_file = join_source_path(parent_source_dir, old_path)
-            child_file = join_source_path(child_source_dir, new_path)
-            parent_content = self.get_file_content(parent_file)
-            child_content = self.get_file_content(child_file)
-            if parent_content is None or child_content is None:
-                continue
-            if parent_content == child_content:
-                record(self._exact_stage(parents, children, renamed=True))
-            else:
-                opcodes = self.diff_matcher.get_diff_opcodes(parent_content.splitlines(), child_content.splitlines())
-                record(self._hungarian_stage(parents, children, parent_content, child_content, opcodes, renamed=True))
-
-        # 3) Global SOTA-style hash fallback for warnings still unmatched after the StaticTracker-like core.
+        # 2) Global SOTA-style hash fallback for warnings still unmatched after
+        #    Exact / Location / Snippet.  This is intentionally retained because
+        #    the Python baseline has no RefactoringMiner-equivalent stage.
         remaining_parents = [w for w in parent_warnings if w["unique_id"] not in parent_tracked]
         remaining_children = [w for w in child_warnings if w["unique_id"] not in child_tracked]
-        record(self._hash_first_match_stage(remaining_parents, remaining_children, parent_source_dir, child_source_dir))
+        complex_maps = [m for m in (refactorings or []) if m.type in COMPLEX_TYPES]
+        if complex_maps:
+            record(self._complex_refactoring_stage(remaining_parents, remaining_children,
+                                                   parent_source_dir, child_source_dir, complex_maps))
+            remaining_parents = [w for w in remaining_parents if w["unique_id"] not in parent_tracked]
+            remaining_children = [w for w in remaining_children if w["unique_id"] not in child_tracked]
+        record(self._hash_stage(remaining_parents, remaining_children, parent_source_dir, child_source_dir))
 
         true_positives = [w for w in parent_warnings if w["unique_id"] not in parent_tracked]
         new_origins = [w for w in child_warnings if w["unique_id"] not in child_tracked]
@@ -598,5 +876,7 @@ class Matcher:
             "unmatched_parent": true_positives,
             "new_origins": new_origins,
             "match_stats": dict(stats),
-            "path_map": rename_map,
+            "path_map": refactoring_target_paths,
+            "refactoring_target_paths": refactoring_target_paths,
+            "refactoring_count": len(refactorings or []),
         }

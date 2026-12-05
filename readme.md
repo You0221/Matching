@@ -1,172 +1,98 @@
-# Python 静态警告跨版本匹配
+# Python 静态分析警告跨版本跟踪
 
-## 1. 数据集标签语义
+本项目面向 Python 开源软件中的静态分析警告，结合源码差异、重构信息和代码上下文建立跨版本警告对应关系，生成带有 TP/FP 标签及辅助修复信息的数据集。
 
-- 每个版本中的 warning instance 独立追踪。
-- 对 v1~v5 中的每条 warning，直接向所有后续采样版本继续寻找。
-- 第一次在某个后续版本完全匹配不到时，按当前数据集定义标为 `true_positive`，并记录 `disappeared_version`。
-- 若一直能匹配到观察窗口末尾，则标为 `false_positive`。
-- v6 没有后续观察窗口，因此不输出 TP/FP 标签。
-- `fix_status` 与 TP/FP 独立，只解释已经消失的 warning 是 `fixed / non_fix / unknown`。
+## 数据集
 
-## 2. Warning 统一表示与 ID
+实验覆盖 10 个开源项目、5 种静态分析工具、60 个源码快照和 299 份警告报告。
 
-保留 Bandit、CodeQL、Horusec、Pylint、Semgrep 五个 converter。converter 统一输出路径、行范围、列、rule id、CWE 等字段。
+- **项目：** Ansible、Bandit、Celery、Django、Flask、NumPy、Pandas、Pydantic、Scikit-learn、Tornado。
+- **工具：** Bandit、CodeQL、Horusec、Pylint、Semgrep。
 
-- `original_id`：严格保留输入 JSON 的原始 id，不参与修改。
-- `unique_id`：仅作为程序内部某个 warning instance 的主键。优先使用 `original_id`；发生重复时只给内部 `unique_id` 添加后缀。
-- 跨版本是否为同一 warning 不由 `unique_id` 决定，而由 Exact / Location / Snippet / Hash 匹配决定。
+| 数据集 | 跟踪方法 | 字段数 | 版本对数¹ |
+| --- | --- | ---: | ---: |
+| `all_warnings_lifecycle_v4.json` | 相邻版本生命周期链 | 20 | 249 |
+| `all_warnings_direct.json` | 固定起点直接匹配 | 19 | 745 |
 
-## 3. 两版本 warning identity matching
+¹ 按项目、工具和可用版本计算。Celery 的 Pylint 有五个可用观测版本，其余组合有六个。
 
-### 3.1 文件分组
+## 方法
 
-先按文件划分 warning。修改文件的 Hungarian 阶段再按 `rule_id` 划分候选子问题。
+### 两版本警告匹配
 
-### 3.2 未修改文件：Exact
+两种跟踪方法共用同一套匹配算法，以规则 ID、源码位置和代码片段为主要匹配依据。
 
-同路径文件内容完全相同时，按以下信息建立一一匹配：
+| 匹配策略 | 描述 |
+| --- | --- |
+| Refactoring-aware | 使用 RefactoringMiner 提供的实体映射，结合位置与代码片段进行重构感知匹配。 |
+| Exact | 在未变化的同路径文件中匹配规则与源码位置相同的警告。 |
+| Location | 基于 Git Myers diff 的区间映射匹配警告位置。 |
+| Snippet | 比较警告对应的精确源码片段。 |
+| Hungarian | 对位置与片段候选进行全局一对一分配。 |
+| Hash | 使用警告首 token 两侧的 100-token 方向上下文哈希，匹配剩余无歧义候选。 |
 
-- `rule_id`
-- start/end line
-- start/end column（工具提供时）
+复杂重构（如 Extract、Inline、Split、Merge）使用精确片段和唯一候选关系进行补充匹配。
 
-### 3.3 修改文件：Location + Snippet + Hungarian
+### 跨版本跟踪与标签
 
-同路径文件发生修改时：
-
-1. Location matching：通过 `difflib.SequenceMatcher` 建立行区间映射，默认 offset 阈值为 3。
-2. Snippet matching：warning 的 start/end line 对应源码片段完全相同才成立。
-3. Location 与 Snippet 等权：Location=1，Snippet=1，同时满足=2。
-4. 将所有候选放入 Hungarian assignment，进行全局一一匹配；行距离只用于同证据分数下的 tie-break。
-
-## 4. Python 下的文件路径变化处理
-
-仅处理一个确定性较高的情况：
-
-- 旧路径在新版本消失；
-- 新版本出现一个新路径；
-- 两个文件完整内容完全一致（SHA-1 相同）；
-- 且目标候选唯一。
-
-满足时将其视为 pure file move/rename，并对映射后的文件继续执行 Exact 或 Location+Snippet+Hungarian。
-
-后续若找到可靠 Python 重构检测工具再补充。
-
-## 5. Hash fallback
-
-- 只比较相同 `rule_id`；
-- warning 上下文按原项目方式 token 化；
-- 比较前 N token hash 或剩余 token hash，任一相同即认为 hash matching 成立；
-- 对每个尚未匹配的 parent warning，按现有 child warning 顺序寻找**第一个尚未匹配且 hash 成立**的 warning；找到后停止。
-
-## 6. Git diff
-
+**Lifecycle：** 依次匹配相邻可用版本，将成功匹配的警告连接成生命周期链。链条中断时，将链中历史成员统一标为 TP；链条持续至最后一个观测版本时，将具有后续观测的历史成员统一标为 FP。
 
 ```text
-source_code/<project>/diffs/
-├── v1-v2.diff
-├── v1-v3.diff
-├── ...
-└── v5-v6.diff
+v1:A → v2:C → v3:D → v4:未匹配     A、C、D = TP
+v1:B → v2:E → … → v6:H           最后版本之前的链成员 = FP
 ```
 
-Fix analysis 使用这些**预生成 Git unified diff**。
+**Direct：** 对每条警告，以其所在版本为固定匹配起点，依次与后续版本比较。首次无法匹配时标为 TP；持续匹配至最后一个观测版本时标为 FP。
 
-流程：
+两种方法均不对最后一个观测版本中的警告输出 TP/FP 标签。这里的 TP/FP 是基于匹配结果的启发式标签，而非人工验证的真值。
 
-```text
-完整 vX-vY.diff
-    -> 找到 warning 对应文件的 diff block
-    -> 根据 AST repair scope 选择与旧版本行范围重叠的完整 Git hunk
-    -> 将这个 diff snippet 直接交给 FixAnalyzer
-    -> 同一个 snippet 写入最终 JSON 的 diff 字段
+### 辅助修复分析
+
+结合 Python AST 与 Git diff 分析警告消失时的代码变化，输出 `fixed`、`non_fix` 或 `unknown`。Lifecycle 在链尾中断时执行分析，并将结果关联至整条链。修复分析仅提供 TP 的辅助判断信息，不参与 TP/FP 标注。
+
+## 数据格式
+
+两份数据集均为 JSON 警告对象数组，每个对象表示一个版本中的警告实例。
+
+| 字段 | 含义 |
+| --- | --- |
+| `id`, `tool`, `project_name`, `version`, `commit_id` | 原始警告标识及来源 |
+| `rule_id`, `rule_name`, `message`, `cwe` | 规则与缺陷信息 |
+| `path`, `line_number`, `slice` | 源码位置与代码切片 |
+| `origin_version`, `disappeared_version` | 首次出现与消失的版本 |
+| `label` | `true_positive` 或 `false_positive` |
+| `fix_status`, `fix_reason`, `diff` | 辅助修复分析结果 |
+| `match_types` | 成功匹配的策略序列 |
+| `match_history` | 完整生命周期成员（仅 Lifecycle） |
+
+Lifecycle 的 `match_history` 按版本顺序记录成员，`match_types` 与相邻成员之间的匹配关系一一对应。例如：
+
+```json
+{
+  "match_history": [
+    {"version": "bandit-1.7.6", "warning_id": "A"},
+    {"version": "bandit-1.7.8", "warning_id": "C"},
+    {"version": "bandit-1.7.9", "warning_id": "D"}
+  ],
+  "match_types": ["exact", "location_and_snippet"]
+}
 ```
 
-## 7. Fix Analysis
+Direct 的 `match_types` 按固定起点与后续版本的成功匹配顺序记录，不包含 `match_history`。
 
-Fix 与 TP/FP 独立。当前使用 Python AST 分别定位：
+## 快速开始
 
-- class
-- function / async function
-- assignment-like variable/field
-- statement
-
-主要判断逻辑：
-
-- 文件被删除 -> `non_fix`；
-- 上下文实体在新版本找不到 -> `non_fix`；
-- warning 位于声明范围：声明发生修改 -> `fixed`，未修改 -> `non_fix`；
-- repair scope 没有代码修改 -> `non_fix`；
-- repair scope 只有删除且相关 hunk 没有 addition -> `non_fix`；
-- 变量/字段相关 warning：对应标识符发生修改 -> `fixed`，否则 `non_fix`；
-- 单行 warning 会继续检查 warning 行到函数末尾；
-- 剩余存在非纯删除代码修改的情况 -> `fixed`；
-- AST 无法解析或需要 Git diff 但对应 diff 无法获取 -> `unknown`。
-
-最终 `fix_reason` 记录原因，例如：
-
-- `警告对应的声明发生代码修改`
-- `估计修复范围内没有代码修改`
-- `相关变量/字段 x 发生代码修改`
-- `函数/修复范围内存在非纯删除的代码修改`
-
-## 9. 主要文件
-
-| 文件 | 作用 |
-|---|---|
-| `matcher.py` | 六版本追踪、TP/FP 标签、Fix 调度、结果输出 |
-| `matching_algorithm.py` | Exact / Location / Snippet / Hungarian / Hash 两版本匹配 |
-| `匹配算法.py` | 兼容旧 import 的包装 |
-| `Warning_group.py` | 文件候选分组 |
-| `diff_matcher.py` | Location 的行区间映射 |
-| `diff_generator.py` | 读取预生成 Git diff、抽取 repair-scope hunk、纯文件移动检测 |
-| `fix_analyzer.py` | Python AST fix/non-fix/unknown 分析 |
-| `path_utils.py` | 路径、行号、line range 统一处理 |
-| `project_config.py` | 工具、项目、commit 顺序 |
-| `cwe_mapper.py` | CWE 映射 |
-| `tests/test_refactor.py` | 核心回归测试 |
-
-## 10. 输入结构
-
-```text
-<base_path>/
-├── warning_set/
-│   └── <tool>/<project>/*.json
-├── source_code/
-│   └── <project>/
-│       ├── <project-version-1>/...
-│       ├── ...
-│       ├── <project-version-6>/...
-│       └── diffs/
-│           ├── v1-v2.diff
-│           ├── v1-v3.diff
-│           └── ...
-└── results/
-```
-
-## 11. 运行
+环境：Python 3.10+、Git、JDK 21 和支持 Python 的 RefactoringMiner（3.1+）。
 
 ```bash
-pip install -r requirements.txt
-python matcher.py --base-path "D:/your/dataset/root"
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
 ```
 
-只跑部分工具/项目：
+- `matcher.py`：Lifecycle 主方法。
+- `matcher_direct.py`：Direct 对照方法。
+- `matching_algorithm.py`：两版本警告匹配核心。
+- `refactoring_support.py`、`fix_analyzer.py`：重构检测与修复分析。
+- `merge_results.py`：合并实验结果为警告数据集。
 
-```bash
-python matcher.py --base-path "D:/your/dataset/root" \
-  --tools bandit semgrep \
-  --projects ansible django
-```
-
-## 12. 输出
-
-`results/<tool>/<project>/`：
-
-- 每个可评估版本的 `*_simplified.json`
-- `project_all_warnings.json`
-- `statistics.json`
-- `matching_summary.json`
-- `version_manifest.json`
-
+输入目录、完整实验及数据集生成命令见 [实验运行说明](RUN_COMPLETE_CN.md)。
